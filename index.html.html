@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="pl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Gest + dźwięk: rejestrator VR</title>
+<style>
+:root{color-scheme:dark;--bg:#14171c;--panel:#1d2229;--line:#343c47;--fg:#e6e9ee;--mut:#9aa4b2;--acc:#5ec8e5}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--fg);font:15px/1.4 system-ui,sans-serif;overflow:hidden}
+canvas{display:block}
+#ui{position:absolute;top:12px;left:12px;width:310px;max-height:calc(100% - 24px);overflow:auto;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px}
+#ui h1{font-size:16px;margin:0 0 8px}
+#ui p{margin:6px 0;color:var(--mut);font-size:13px}
+button,.file{display:inline-block;background:#2a323c;color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:7px 10px;margin:3px 3px 3px 0;font:inherit;cursor:pointer}
+button:hover,.file:hover{border-color:var(--acc)}
+button:focus-visible,input:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+button.main{background:var(--acc);color:#06222b;border-color:var(--acc);font-weight:600}
+.row{margin:8px 0 2px;font-size:13px}.row b{float:right;font-weight:400;color:var(--mut)}
+input[type=range]{width:100%}
+#st{margin-top:8px;font-size:13px;color:var(--acc);min-height:1.4em}
+</style>
+</head>
+<body>
+<div id="ui">
+  <h1>Gest + dźwięk</h1>
+  <button class="main" id="vr">Wejdź w VR</button><br>
+  <button id="dl">Pobierz JSON</button>
+  <label class="file">Wczytaj JSON<input id="ld" type="file" accept=".json" hidden></label>
+  <button id="rs" hidden>Przywróć autozapis</button>
+  <button id="cl">Wyczyść</button>
+  <p>W VR: spust rysuje (siła nacisku wpływa na grubość), przycisk B lub Y cofa ostatnie pociągnięcie. Suwaki działają na żywo i przebudowują cały rysunek z zapisanych danych.</p>
+  <div id="sl"></div>
+  <div id="st"></div>
+</div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+const $=id=>document.getElementById(id);
+const status=t=>$("st").textContent=t;
+const r1=v=>Math.round(v*10)/10,r3=v=>Math.round(v*1e3)/1e3,r4=v=>Math.round(v*1e4)/1e4,r5=v=>Math.round(v*1e5)/1e5;
+
+/* ---------- Dane sesji ---------- */
+const newSession=()=>({format:"gesture-sound/1",created:new Date().toISOString(),device:navigator.userAgent,audioInfo:null,params:null,
+  // strokes[]: t[s], p[x,y,z,...] (m), q[x,y,z,w,...], v[m/s], tr[0..1], rms, f0[Hz,0=brak], sc[Hz]
+  strokes:[],
+  // audio: ciągły zapis cech dźwięku co klatkę (t[s], rms, f0[Hz], centroid[Hz])
+  audio:{t:[],rms:[],f0:[],centroid:[]}});
+let session=newSession();
+
+/* ---------- Mapowanie: dane -> forma (parametry z przeglądarki) ---------- */
+const DEF={base:6,speedGain:1.5,loudGain:1.5,hueStart:0.6,hueSpan:0.7,fmin:80,fmax:1000};
+const SL=[["base","Rozmiar bazowy (mm)",1,30,0.5],["speedGain","Wpływ prędkości na rozmiar",-0.9,4,0.1],
+ ["loudGain","Wpływ głośności na rozmiar",-0.9,4,0.1],["hueStart","Barwa początkowa",0,1,0.01],
+ ["hueSpan","Zakres barwy (wysokość dźwięku)",-1,1,0.01],["fmin","Najniższy ton (Hz)",50,400,5],["fmax","Najwyższy ton (Hz)",400,2000,10]];
+let P={...DEF};
+try{Object.assign(P,JSON.parse(localStorage.getItem("gs-params")||"{}"))}catch(e){}
+function style(v,tr,rms,f0){
+  const vn=Math.min(v/2,1),ln=Math.min(rms/0.2,1);
+  let r=P.base*(1+P.speedGain*vn)*(1+P.loudGain*ln)*(0.3+0.7*tr);
+  r=Math.min(Math.max(r,0.5),60)/1000;
+  let h=0,s=0.1;
+  if(f0>0){const t=Math.min(Math.max(Math.log2(f0/P.fmin)/Math.log2(P.fmax/P.fmin),0),1);
+    h=(((P.hueStart+t*P.hueSpan)%1)+1)%1;s=0.9;}
+  return [r,h,s,0.45+0.2*ln];
+}
+
+/* ---------- Scena ---------- */
+const renderer=new THREE.WebGLRenderer({antialias:true});
+renderer.setPixelRatio(Math.min(devicePixelRatio,2));renderer.xr.enabled=true;
+document.body.appendChild(renderer.domElement);
+const scene=new THREE.Scene();scene.background=new THREE.Color(0x14171c);
+const camera=new THREE.PerspectiveCamera(60,1,0.02,50);
+scene.add(new THREE.HemisphereLight(0xffffff,0x334455,1.0));
+const dl=new THREE.DirectionalLight(0xffffff,0.6);dl.position.set(1,2,1);scene.add(dl);
+scene.add(new THREE.GridHelper(4,16,0x445060,0x2a323c));
+
+const MAXI=40000;
+const mesh=new THREE.InstancedMesh(new THREE.IcosahedronGeometry(1,0),new THREE.MeshLambertMaterial({color:0xffffff}),MAXI);
+mesh.frustumCulled=false;mesh.count=0;mesh.setColorAt(0,new THREE.Color(1,1,1));scene.add(mesh);
+let N=0,dirty=false;const M=new THREE.Matrix4(),C=new THREE.Color();
+function put(i,x,y,z,v,tr,rms,f0){const [r,h,s,l]=style(v,tr,rms,f0);M.makeScale(r,r,r);M.setPosition(x,y,z);
+  mesh.setMatrixAt(i,M);C.setHSL(h,s,l);mesh.setColorAt(i,C);}
+function flush(){mesh.count=N;mesh.instanceMatrix.needsUpdate=true;mesh.instanceColor.needsUpdate=true;dirty=false;}
+function rebuild(){N=0;for(const s of session.strokes)for(let i=0;i<s.t.length&&N<MAXI;i++)
+  put(N++,s.p[3*i],s.p[3*i+1],s.p[3*i+2],s.v[i],s.tr[i],s.rms[i],s.f0[i]);flush();info();}
+function info(){status(`Pociągnięcia: ${session.strokes.length}, wyrenderowane punkty: ${N}/${MAXI}, klatki audio: ${session.audio.t.length}, mikrofon: ${micOn?"włączony":"wyłączony"}`);}
+
+/* ---------- Mikrofon i analiza dźwięku ---------- */
+let ctx,an,micOn=false;const tbuf=new Float32Array(2048),fbuf=new Uint8Array(1024),cbuf=new Float32Array(2100);
+const au={rms:0,f0:0,sc:0};let fc=0;
+async function initMic(){
+  try{
+    const st=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
+    ctx=new (window.AudioContext||window.webkitAudioContext)();await ctx.resume();
+    an=ctx.createMediaStreamSource(st);const a=ctx.createAnalyser();a.fftSize=2048;a.smoothingTimeConstant=0;an.connect(a);an=a;
+    micOn=true;session.audioInfo={sampleRate:ctx.sampleRate,fftSize:2048,echoCancellation:false,noiseSuppression:false,autoGainControl:false};
+  }catch(e){micOn=false;status("Mikrofon niedostępny: "+e.message+". Rysowanie zadziała bez dźwięku.");}
+}
+function pitch(){
+  const sr=ctx.sampleRate,n=1024,lo=Math.floor(sr/1000),hi=Math.min(Math.floor(sr/70),2048-n-1);
+  let c0=0;for(let i=0;i<n;i++)c0+=tbuf[i]*tbuf[i];if(c0<1e-6)return 0;
+  let mx=0;for(let l=lo;l<=hi;l++){let s=0;for(let i=0;i<n;i++)s+=tbuf[i]*tbuf[i+l];cbuf[l]=s/c0;if(cbuf[l]>mx)mx=cbuf[l];}
+  if(mx<0.4)return 0;
+  for(let l=lo+1;l<hi;l++)if(cbuf[l]>=0.9*mx&&cbuf[l]>=cbuf[l-1]&&cbuf[l]>=cbuf[l+1])return sr/l;
+  return 0;
+}
+function analyse(){
+  if(!micOn)return;
+  an.getFloatTimeDomainData(tbuf);let e=0;for(let i=0;i<2048;i++)e+=tbuf[i]*tbuf[i];au.rms=Math.sqrt(e/2048);
+  if((fc&1)===0)au.f0=au.rms>0.01?pitch():0;
+  an.getByteFrequencyData(fbuf);const bw=ctx.sampleRate/2048;let a=0,b=0;
+  for(let i=1;i<1024;i++){a+=i*bw*fbuf[i];b+=fbuf[i];}au.sc=b>0?a/b:0;
+}
+
+/* ---------- Kontrolery ---------- */
+const ctrls=[0,1].map(i=>{
+  const c=renderer.xr.getController(i);
+  const cur=new THREE.Mesh(new THREE.SphereGeometry(1,12,8),new THREE.MeshBasicMaterial({color:0xffffff}));
+  cur.scale.setScalar(0.005);c.add(cur);scene.add(c);
+  const st={c,cur,src:null,hand:"?",prev:new THREE.Vector3(),has:false,pv:0,stroke:null,lastP:new THREE.Vector3(),hasLast:false,wasB:false};
+  c.addEventListener("connected",e=>{st.src=e.data;st.hand=e.data.handedness;st.has=false;});
+  c.addEventListener("disconnected",()=>{st.src=null;st.stroke=null;});
+  return st;});
+function undo(){session.strokes.pop();ctrls.forEach(s=>s.stroke=null);rebuild();}
+
+/* ---------- Pętla ---------- */
+let t0=0,last=0;
+renderer.setAnimationLoop(()=>{
+  const now=performance.now()/1000;
+  if(renderer.xr.isPresenting){
+    const t=now-t0,dt=Math.max(now-last,1e-3);last=now;fc++;analyse();
+    if(micOn){const A=session.audio;A.t.push(r3(t));A.rms.push(r5(au.rms));A.f0.push(r1(au.f0));A.centroid.push(Math.round(au.sc));}
+    for(const st of ctrls){
+      if(!st.src)continue;
+      const pos=st.c.position;
+      const v=st.has?pos.distanceTo(st.prev)/dt:0;st.pv=st.pv*0.6+v*0.4;st.prev.copy(pos);st.has=true;
+      const gp=st.src.gamepad,tr=gp&&gp.buttons[0]?gp.buttons[0].value:0;
+      const bB=!!(gp&&gp.buttons[5]&&gp.buttons[5].pressed);if(bB&&!st.wasB)undo();st.wasB=bB;
+      const [r,h,s,l]=style(st.pv,Math.max(tr,0.3),au.rms,au.f0);
+      st.cur.scale.setScalar(r);st.cur.material.color.setHSL(h,s,l);
+      if(tr>0.05){
+        if(!st.stroke){st.stroke={id:session.strokes.length,hand:st.hand,t:[],p:[],q:[],v:[],tr:[],rms:[],f0:[],sc:[]};
+          session.strokes.push(st.stroke);st.hasLast=false;}
+        if(!st.hasLast||pos.distanceTo(st.lastP)>0.003){
+          const s_=st.stroke,q=st.c.quaternion;
+          const px=r4(pos.x),py=r4(pos.y),pz=r4(pos.z),vv=r3(st.pv),tt=r3(tr),rr=r5(au.rms),ff=r1(au.f0);
+          s_.t.push(r3(t));s_.p.push(px,py,pz);s_.q.push(r4(q.x),r4(q.y),r4(q.z),r4(q.w));
+          s_.v.push(vv);s_.tr.push(tt);s_.rms.push(rr);s_.f0.push(ff);s_.sc.push(Math.round(au.sc));
+          if(N<MAXI){put(N++,px,py,pz,vv,tt,rr,ff);dirty=true;}
+          st.lastP.copy(pos);st.hasLast=true;
+        }
+      }else st.stroke=null;
+    }
+    if(dirty)flush();
+  }else{
+    camY+=0;const cx=pivot.x+camD*Math.cos(camP)*Math.sin(camA),cy=pivot.y+camD*Math.sin(camP),cz=pivot.z+camD*Math.cos(camP)*Math.cos(camA);
+    camera.position.set(cx,cy,cz);camera.lookAt(pivot);
+  }
+  renderer.render(scene,camera);
+});
+let camY=0,camA=0.4,camP=0.25,camD=2.2;const pivot=new THREE.Vector3(0,1.2,-0.5);
+const cv=renderer.domElement;let drag=false;
+cv.onpointerdown=e=>{drag=true};addEventListener("pointerup",()=>drag=false);
+addEventListener("pointermove",e=>{if(drag){camA-=e.movementX*0.006;camP=Math.max(-1.2,Math.min(1.4,camP+e.movementY*0.006));}});
+cv.onwheel=e=>{camD=Math.max(0.5,Math.min(8,camD*(1+e.deltaY*0.001)))};
+function resize(){renderer.setSize(innerWidth,innerHeight);camera.aspect=innerWidth/innerHeight;camera.updateProjectionMatrix();}
+addEventListener("resize",resize);resize();
+
+renderer.xr.addEventListener("sessionstart",()=>{
+  const A=session.audio.t;t0=performance.now()/1000-(A.length?A[A.length-1]+0.5:0);last=performance.now()/1000;
+  ctrls.forEach(s=>{s.stroke=null;s.has=false;});});
+renderer.xr.addEventListener("sessionend",()=>{autosave();info();});
+
+/* ---------- Interfejs ---------- */
+function buildSliders(){
+  $("sl").innerHTML="";
+  for(const [k,label,min,max,step] of SL){
+    const d=document.createElement("div"),id="s_"+k;
+    d.innerHTML=`<div class="row"><label for="${id}">${label}</label><b id="v_${k}">${P[k]}</b></div><input id="${id}" type="range" min="${min}" max="${max}" step="${step}" value="${P[k]}">`;
+    $("sl").appendChild(d);
+    d.querySelector("input").oninput=e=>{P[k]=+e.target.value;$("v_"+k).textContent=P[k];
+      try{localStorage.setItem("gs-params",JSON.stringify(P))}catch(_){}rebuild();};
+  }
+}
+buildSliders();
+
+$("vr").onclick=async()=>{
+  try{
+    if(!navigator.xr||!(await navigator.xr.isSessionSupported("immersive-vr")))return status("Ta przeglądarka nie obsługuje trybu immersive-vr. Otwórz stronę w przeglądarce Meta Quest przez HTTPS.");
+    if(!micOn)await initMic();
+    const s=await navigator.xr.requestSession("immersive-vr",{optionalFeatures:["local-floor"]});
+    renderer.xr.setReferenceSpaceType("local-floor");await renderer.xr.setSession(s);
+  }catch(e){status("Nie udało się wejść w VR: "+e.message);}
+};
+$("dl").onclick=()=>{
+  session.params={...P};
+  const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([JSON.stringify(session)],{type:"application/json"}));
+  a.download="sesja-"+new Date().toISOString().slice(0,19).replace(/[:T]/g,"-")+".json";a.click();
+};
+$("ld").onchange=async e=>{
+  const f=e.target.files[0];if(!f)return;
+  try{const o=JSON.parse(await f.text());if(!String(o.format).startsWith("gesture-sound"))throw new Error("to nie jest plik sesji");
+    session=o;if(o.params){Object.assign(P,o.params);buildSliders();}rebuild();}
+  catch(err){status("Nie udało się wczytać pliku: "+err.message);}
+  e.target.value="";
+};
+$("cl").onclick=()=>{if(confirm("Usunąć wszystkie pociągnięcia i dane audio z bieżącej sesji?")){session=newSession();rebuild();}};
+function autosave(){try{session.params={...P};localStorage.setItem("gs-autosave",JSON.stringify(session));}catch(e){status("Autozapis nie powiódł się (za dużo danych). Użyj Pobierz JSON.");}}
+try{if(localStorage.getItem("gs-autosave"))$("rs").hidden=false;}catch(e){}
+$("rs").onclick=()=>{try{session=JSON.parse(localStorage.getItem("gs-autosave"));rebuild();}catch(e){status("Nie udało się przywrócić autozapisu.");}};
+info();
+</script>
+</body>
+</html>
